@@ -91,7 +91,7 @@ sequence counter restarts without being reported as packet loss.
 | What | Where |
 |---|---|
 | Pins, volume, debounce | `firmware/bme_stream/main/board_config.h` |
-| Notification sound | replace `main/notify.wav` (16 kHz, 16-bit, mono PCM) |
+| Notification sound | replace `firmware/bme_stream/audio/notify.wav` (16 kHz, 16-bit, mono PCM); conversion tip in that folder's README |
 | Boot-time audio self-test | `menuconfig → BME acquisition → BME_AUDIO_TEST_ON_BOOT` |
 | ADC inputs / bench mode | `menuconfig → BME acquisition` |
 | Build and flash | see `README.md` (`. F:\Espressif\idf.ps1`, then `idf.py -B F:\Espressif\builds\bme_stream -p COM3 flash`) |

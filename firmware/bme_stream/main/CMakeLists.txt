@@ -4,5 +4,6 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES bt nvs_flash esp_adc esp_timer driver
     # Baked into the firmware; audio_clip.c parses it at runtime.
-    EMBED_FILES "notify.wav"
+    # Drop the sound to use into ../audio/notify.wav (16 kHz, 16-bit, mono PCM).
+    EMBED_FILES "../audio/notify.wav"
 )
