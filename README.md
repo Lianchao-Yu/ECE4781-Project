@@ -51,10 +51,30 @@ a short chime and marks that instant on the waveforms.
 firmware sends the same sample in both slots, so either wiring gives full
 volume. A 3 W amp on the USB rail can brown out the board at high volume.
 
-The sound lives in **`firmware/bme_stream/audio/notify.wav`** (16 kHz,
-16-bit, mono PCM). Drop in a recorded or downloaded clip under that name,
-rebuild, and it is baked into the firmware; `audio/README.md` has an `ffmpeg`
-conversion example.
+### Changing the sound
+
+The sound lives in **`firmware/bme_stream/audio/notify.wav`**. Drop in a
+recorded or downloaded clip under that name, rebuild and flash — no code
+changes.
+
+- WAV, PCM, 16-bit, **mono**; 16 kHz recommended (up to 48 kHz works)
+- keep the file name `notify.wav`: the linker symbol comes from it
+- convert anything else with ffmpeg:
+
+```bash
+ffmpeg -i input.mp3 -ac 1 -ar 16000 -sample_fmt s16 -c:a pcm_s16le notify.wav
+```
+
+```powershell
+. F:\Espressif\idf.ps1
+cd firmware\bme_stream
+idf.py -B F:\Espressif\builds\bme_stream -p COM3 build flash
+```
+
+The boot log confirms the clip: `audio_clip: clip ready: 20800 samples @
+16000 Hz (1.30 s)`. A wrong format logs `unsupported WAV: ...` and the button
+stays silent. The clip is stored in flash (~32 KB per second), so keep it to a
+few seconds.
 
 ### Button
 
