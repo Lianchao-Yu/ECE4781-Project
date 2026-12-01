@@ -88,11 +88,13 @@ together with the chime.
 | Motor | ERM/LRA on the screw terminal or JST |
 
 - Effect number, actuator type (ERM/LRA) and the I²C address live in
-  `menuconfig → BME haptics (DRV2605L)`. Default: ERM, effect 47
-  ("Buzz 1", ~1 s, matching the chime).
-- ERM runs on the built-in TS2200 library in open-loop mode, so no motor
-  calibration is needed. LRA uses library 6 with the standard 200 Hz
-  open-loop period.
+  `menuconfig → BME haptics (DRV2605L)`. The driver runs the DRV2605L in
+  **RTP mode**, so the vibration lasts exactly the configured
+  **`BME_HAPTIC_DURATION_MS` (default 10000 ms = 10 s)** at
+  `BME_HAPTIC_AMPLITUDE` (0–127, default full drive). Pressing the button
+  again restarts the 10 s countdown.
+- ERM runs in open-loop mode, so no motor calibration is needed. LRA uses
+  the standard 200 Hz open-loop period.
 - Without the board attached the firmware logs one warning and everything
   else (chime, BLE, EDA) keeps working.
 - The press handler is in `main.c` (`on_button_press`): haptic trigger,
