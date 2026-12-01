@@ -12,8 +12,8 @@ a short chime and marks that instant on the waveforms.
 |---|---|---|
 | GPIO4 | EMG front-end output | ADC1 channel 3 |
 | GPIO5 | PPG front-end output | ADC1 channel 4 |
-| GPIO3 | EDA board **SDA** | I2C data |
-| GPIO46 | EDA board **SCL** | I2C clock (strapping pin, keep idling high) |
+| GPIO8 | EDA board **SDA** | I2C data |
+| GPIO9 | EDA board **SCL** | I2C clock |
 | GPIO15 | MAX98357A **BCLK** | I2S bit clock |
 | GPIO16 | MAX98357A **LRC** | I2S word select |
 | GPIO17 | MAX98357A **DIN** | I2S data |
@@ -42,15 +42,21 @@ transimpedance) over I2C:
 
 | EDA board | ESP32-S3 |
 |---|---|
-| SDA | GPIO3 |
-| SCL | GPIO46 |
+| SDA | GPIO8 |
+| SCL | GPIO9 |
 | VCC | 3V3 (board accepts 3.3–5 V) |
 | GND | GND |
 
 - I2C address **0x48** by default, **0x49** with the ADDR jumper closed
-  (`menuconfig → BME acquisition → EDA board I2C address`).
-- The board's onboard pull-ups keep GPIO46 high at reset, which its strapping
-  state expects — just don't tie it low while powering up.
+  (`menuconfig → BME acquisition → EDA board I2C address`). The firmware
+  tries both and logs an empty-bus warning if neither answers.
+- GPIO8/GPIO9 are the conventional ESP32-S3 I2C pair and are plain I/O pins
+  (unlike GPIO3/GPIO46, which are strapping pins and on some boards are
+  pulled low at reset).
+- **VCC must be connected**: an unpowered board's onboard pull-ups tie
+  SDA/SCL to a dead rail, so the bus reads low and no address answers.
+  The boot log prints the raw idle levels (`SDA=1 SCL=1` means the wiring
+  is good).
 - Output is **absolute conductance in units of 0.01 µS** (±100 µS fits the
   int16 frame field); resolution ≈ 0.05 µS per sample, host-side low-pass
   smooths further.

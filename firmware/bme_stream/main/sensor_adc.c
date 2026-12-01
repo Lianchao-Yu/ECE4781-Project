@@ -106,6 +106,8 @@ void sensor_read(sensor_sample_t *out)
 {
     int raw;
 
+    out->eda_absent = !eda_tla2022_ready();
+
     read_channel(s_ch_emg, &raw);
     out->emg = raw_to_sample(raw);
     out->saturated = !s_bench && (raw <= 2 || raw >= 4093);

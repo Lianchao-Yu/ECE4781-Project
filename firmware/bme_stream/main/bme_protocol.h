@@ -7,6 +7,7 @@
  *   offset 2  : version     0x01
  *   offset 3  : flags       bit0 = bench mode (floating inputs, no sensors)
  *                           bit1 = ADC saturated
+ *                           bit2 = EDA board not detected (I2C probe failed)
  *   offset 4  : seq         uint16, incremented per frame, used for loss stats
  *   offset 6  : n_emg       number of EMG samples in this frame (normally 10)
  *   offset 7  : emg[10]     int16 x 10, sampled at 1 kHz
@@ -29,6 +30,7 @@
 
 #define BME_FLAG_BENCH (1u << 0)
 #define BME_FLAG_SATURATED (1u << 1)
+#define BME_FLAG_EDA_ABSENT (1u << 2)
 
 typedef struct __attribute__((packed)) {
     uint8_t magic0;

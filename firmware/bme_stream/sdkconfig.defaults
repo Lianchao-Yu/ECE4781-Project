@@ -18,8 +18,8 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_BME_GPIO_EMG=4
 CONFIG_BME_GPIO_PPG=5
 # EDA comes over I2C from the TLA2022 skin-conductance board (0x48, or 0x49 with ADDR jumper)
-CONFIG_BME_I2C_SDA_GPIO=3
-CONFIG_BME_I2C_SCL_GPIO=46
+CONFIG_BME_I2C_SDA_GPIO=8
+CONFIG_BME_I2C_SCL_GPIO=9
 CONFIG_BME_I2C_EDA_ADDR=0x48
 # Inputs are left floating on the bench, so readings are random noise
 CONFIG_BME_BENCH_MODE=y

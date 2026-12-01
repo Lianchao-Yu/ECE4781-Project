@@ -17,6 +17,7 @@ typedef struct {
     bool ppg_new;
     bool eda_new;
     bool saturated;
+    bool eda_absent;  /* EDA board did not answer on I2C at init */
 } sensor_sample_t;
 
 /* Configure the ADC inputs (pins come from menuconfig). */

@@ -8,18 +8,25 @@
  */
 #include "eda_tla2022.h"
 
+#include <stdio.h>
+
 #include "esp_check.h"
 #include "esp_log.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "eda_tla2022";
 
 #define TLA2022_REG_CONV 0x00
 #define TLA2022_REG_CFG  0x01
 
-/* Config: MUX=100b (AIN0-AIN1 diff), PGA=010b (+/-2.048 V), MODE=0
- * (continuous), DR=011b (920 SPS), comparator off. */
-#define TLA2022_CFG_CONTINUOUS 0x1460
+/* Config: MUX=000 (AIN0-AIN1 differential; the TLA2022 only has this one
+ * input pair - MUX 100..111 are single-ended options on the 4-channel
+ * TLA2024), PGA=010 (+/-2.048 V), MODE=0 (continuous), DR=011 (920 SPS),
+ * comparator off. */
+#define TLA2022_CFG_CONTINUOUS 0x0460
 
 /* Front-end scaling (see eda_tla2022.h): 1 LSB = 1 mV = 51/1000 uS,
  * so centi-uS = raw * 51 / 10. */
@@ -64,8 +71,78 @@ static esp_err_t tla2022_read_reg16(uint8_t reg, uint16_t *val)
     return ESP_OK;
 }
 
+/* Log the addresses that answer on the bus; a missing board is the most
+ * common reason for a flat EDA trace, so make the diagnosis visible. */
+static void scan_bus(i2c_master_bus_handle_t bus)
+{
+    /* 110 probes with the driver's timeout log enabled would flood the
+     * console; mute the driver during the sweep. */
+    esp_log_level_set("i2c.master", ESP_LOG_NONE);
+
+    int found = 0;
+    for (uint8_t a = 0x08; a <= 0x77; a++) {
+        if (i2c_master_probe(bus, a, 10) == ESP_OK) {
+            ESP_LOGW(TAG, "  I2C device found at 0x%02X", a);
+            found++;
+        }
+    }
+
+    esp_log_level_set("i2c.master", ESP_LOG_ERROR);
+    if (!found) {
+        ESP_LOGW(TAG, "  I2C scan: no device answered (check VCC/GND/SDA/SCL)");
+    }
+}
+
+/* Both lines must idle high before the first transaction; if they do not,
+ * the board is unpowered or the wiring is wrong, which is a different (and
+ * much more common) failure than a wrong address. */
+
+
+/* Read the raw levels with the internal pull-ups forced on, before the I2C
+ * peripheral takes over the pins. Both must be high: a low line at this
+ * point means an external pull-down (unpowered board, short, or a dev board
+ * that ties the pin low), not a software problem.
+ *
+ * A few spare pins are sampled too: if the configured pair reads low while
+ * the spares read high, the board (not the firmware) is holding those pins
+ * down and a different pair should be configured. */
+static void probe_pins_idle(void)
+{
+    /* GPIO0 is a control: it has a pull-up on essentially every dev board,
+     * so it should read 1. If even that reads 0 the measurement is suspect. */
+    static const int candidates[] = { 8, 9, 10, 11, 12, 13, 14, 21, 47, 48, 0 };
+    const int n = sizeof(candidates) / sizeof(candidates[0]);
+
+    for (int i = 0; i < n; i++) {
+        gpio_set_direction(candidates[i], GPIO_MODE_INPUT);
+        gpio_set_pull_mode(candidates[i], GPIO_PULLUP_ONLY);
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+
+    char line[160];
+    int off = 0;
+    for (int i = 0; i < n; i++) {
+        off += snprintf(line + off, sizeof(line) - off, "GPIO%d=%d ",
+                        candidates[i], gpio_get_level(candidates[i]));
+        if (off >= (int)sizeof(line) - 16) {
+            break;
+        }
+    }
+    ESP_LOGI(TAG, "pull-up levels: %s", line);
+
+    int sda = gpio_get_level(CONFIG_BME_I2C_SDA_GPIO);
+    int scl = gpio_get_level(CONFIG_BME_I2C_SCL_GPIO);
+    if (!(sda && scl)) {
+        ESP_LOGW(TAG, "configured I2C pair SDA=GPIO%d SCL=GPIO%d reads %d/%d "
+                 "(both must be 1; see the scan above for a usable pair)",
+                 CONFIG_BME_I2C_SDA_GPIO, CONFIG_BME_I2C_SCL_GPIO, sda, scl);
+    }
+}
+
 void eda_tla2022_init(void)
 {
+    probe_pins_idle();
+
     i2c_master_bus_config_t bus_cfg = {
         .i2c_port = I2C_NUM_0,
         .sda_io_num = CONFIG_BME_I2C_SDA_GPIO,
@@ -78,21 +155,32 @@ void eda_tla2022_init(void)
     };
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &s_bus));
 
-    const uint8_t addr = (uint8_t)CONFIG_BME_I2C_EDA_ADDR;
+    /* Probe before adding the device: the board's ADDR jumper may move it
+     * between 0x48 and 0x49, so accept either instead of silently going dark.
+     * If neither answers, scan the bus once and log what is actually there. */
+    uint8_t addr = (uint8_t)CONFIG_BME_I2C_EDA_ADDR;
+    esp_err_t err = i2c_master_probe(s_bus, addr, I2C_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        uint8_t alt = (addr == 0x48) ? 0x49 : 0x48;
+        if (i2c_master_probe(s_bus, alt, I2C_TIMEOUT_MS) == ESP_OK) {
+            ESP_LOGW(TAG, "board not at 0x%02X, found at 0x%02X (ADDR jumper?)", addr, alt);
+            addr = alt;
+        } else {
+            ESP_LOGW(TAG, "no EDA board on SDA=%d SCL=%d, scanning bus:", 
+                     CONFIG_BME_I2C_SDA_GPIO, CONFIG_BME_I2C_SCL_GPIO);
+            scan_bus(s_bus);
+            return;
+        }
+    }
+
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = addr,
-        .scl_speed_hz = 400000,
+        /* 100 kHz: short Qwiic leads and the board's pull-ups are happy at
+         * 400 kHz, but long header wires with only weak pull-ups are not. */
+        .scl_speed_hz = 100000,
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(s_bus, &dev_cfg, &s_dev));
-
-    esp_err_t err = i2c_master_probe(s_bus, addr, I2C_TIMEOUT_MS);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "no EDA board at 0x%02X on SDA=%d SCL=%d: %s (bench?)",
-                 addr, CONFIG_BME_I2C_SDA_GPIO, CONFIG_BME_I2C_SCL_GPIO,
-                 esp_err_to_name(err));
-        return;
-    }
 
     err = tla2022_write_reg(TLA2022_REG_CFG, TLA2022_CFG_CONTINUOUS);
     if (err != ESP_OK) {

@@ -60,6 +60,9 @@ static void sample_task(void *arg)
         if (s.saturated) {
             frame.flags |= BME_FLAG_SATURATED;
         }
+        if (s.eda_absent) {
+            frame.flags |= BME_FLAG_EDA_ABSENT;
+        }
 
         if (idx == BME_EMG_PER_FRAME) {
             frame.ppg = last_ppg;
@@ -73,7 +76,7 @@ static void sample_task(void *arg)
                 }
             }
             frame.seq++;
-            frame.flags &= ~BME_FLAG_SATURATED;
+            frame.flags &= ~(BME_FLAG_SATURATED | BME_FLAG_EDA_ABSENT);
             idx = 0;
             total++;
         }

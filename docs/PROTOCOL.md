@@ -29,7 +29,7 @@ A frame is 31 bytes and is sent about 100 times per second, roughly 3.1 kB/s.
 | 0 | 1 | uint8 | magic0 | always `0xA5` |
 | 1 | 1 | uint8 | magic1 | always `0x5A` |
 | 2 | 1 | uint8 | version | currently `0x01` |
-| 3 | 1 | uint8 | flags | bit0 = bench mode (floating inputs), bit1 = ADC saturated |
+| 3 | 1 | uint8 | flags | bit0 = bench mode (floating inputs), bit1 = ADC saturated, bit2 = EDA board not detected |
 | 4 | 2 | uint16 | seq | incremented per frame, used for loss statistics |
 | 6 | 1 | uint8 | n_emg | EMG samples in this frame, normally 10 |
 | 7 | 20 | int16[10] | emg | 10 EMG samples |
@@ -99,6 +99,8 @@ frame and logs a warning instead of sending truncated data.
 - Sequence numbers wrap at 16 bits: `gap = (seq - last_seq) & 0xFFFF`. A gap
   larger than a few thousand frames means the device rebooted, not that data
   was lost.
-- EDA is best displayed with a 0.2–0.5 s moving average; PPG can be shown raw.
+- EDA is absolute skin conductance from the I2C board: int16 in units of
+  0.01 uS (100 uS full scale). Display it with a 0.2–0.5 s moving average;
+  PPG can be shown raw. Skin impedance is Z = 1 / G (10 uS <-> 100 kOhm).
 - CSV recording expands each frame into 1 ms rows for EMG and holds the latest
   PPG/EDA value for the whole frame.

@@ -77,6 +77,33 @@ BASE_SPAN_MV = 3200.0
 # (raw - 2048) * 8, so one count is 3.1 / 4095 / 8 V.
 MV_PER_COUNT = 3.1 / 4095.0 / 8.0 * 1000.0
 
+# EDA no longer uses the internal ADC: it comes from the TLA2022
+# skin-conductance board over I2C (0.5 V constant-voltage front-end).
+# The firmware reports absolute conductance with one count = 0.01 uS, so
+# the EDA pane is scaled straight to uS instead of mV.
+EDA_US_PER_COUNT = 0.01
+# 1x zoom covers the board's 0-100 uS window; zoom in for detail.
+BASE_SPAN_US = 100.0
+# Conductance is a small signal: a fixed 100 uS span makes a 2-5 uS trace
+# look dead flat. The first fit picks a tighter span instead, with a floor so
+# an open-electrode (0 uS) trace still has a stable, readable axis.
+EDA_MIN_SPAN_US = 5.0
+
+# Display conversion per channel: raw frame counts -> plotted unit.
+CHANNEL_SCALE = {"emg": MV_PER_COUNT, "ppg": MV_PER_COUNT, "eda": EDA_US_PER_COUNT}
+# Nominal Y span at 1x per channel.
+BASE_SPANS = {"emg": BASE_SPAN_MV, "ppg": BASE_SPAN_MV, "eda": BASE_SPAN_US}
+
+
+def impedance_text(value_us: float) -> str | None:
+    """Skin impedance equivalent of a conductance reading, for the hover box.
+
+    Z = 1 / G: 10 uS <-> 100 kOhm. An open lead pair reports as no current.
+    """
+    if value_us <= 0.05:
+        return "Z = open"
+    return f"Z = {1000.0 / value_us:.0f} kΩ"
+
 CMD_START = b"\x01"
 CMD_STOP = b"\x00"
 
@@ -166,6 +193,7 @@ class Buffers:
     last_seq: int | None = None
     bench: bool = False
     saturated: bool = False
+    eda_absent: bool = False
 
     def clear(self) -> None:
         with self.lock:
@@ -176,6 +204,7 @@ class Buffers:
             self.lost = 0
             self.last_seq = None
             self.emg_rate = 0.0
+            self.eda_absent = False
 
     def oldest_seconds(self) -> float:
         with self.lock:
@@ -222,6 +251,7 @@ class Decoder:
                 self.bufs.frames += 1
                 self.bufs.bench = bool(flags & 0x01)
                 self.bufs.saturated = bool(flags & 0x02)
+                self.bufs.eda_absent = bool(flags & 0x04)
                 self.bufs.emg.push_many(emg)
                 self.bufs.ppg.push(ppg)
                 self.bufs.eda.push(eda)
@@ -396,20 +426,28 @@ class WavePane(QWidget):
 
     LEFT, RIGHT, TOP, BOTTOM = 62, 12, 24, 38
 
-    def __init__(self, title: str, color: str, base_span_mv: float):
+    def __init__(self, title: str, color: str, base_span: float,
+                 unit: str = "mV", y_label: str = "Amplitude (mV)",
+                 decimals: int = 0, hover_extra=None):
         super().__init__()
         self.setMinimumHeight(140)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._title = title
         self._color = QColor(color)
-        self._base_span = base_span_mv
+        self._base_span = base_span
+        self._unit = unit
+        self._y_label = y_label
+        self._decimals = decimals
+        # Optional callable(value) -> str appended to the hover readout
+        # (the EDA pane shows the impedance equivalent of its conductance).
+        self._hover_extra = hover_extra
         self._window_s = 5.0
         self._t0 = 0.0
         self._t1 = 5.0
         self._start_s = 0.0
         self._center = 0.0
-        self._span = base_span_mv
+        self._span = base_span
         self._values = np.empty(0, np.float32)
         self._fs = 1000.0
         self._font = QFont("Segoe UI", 8)
@@ -450,6 +488,11 @@ class WavePane(QWidget):
         plot = self._plot_rect()
         bottom = QRectF(plot.left(), plot.bottom(), plot.width(), self.BOTTOM)
         self.update(plot.toAlignedRect().united(bottom.toAlignedRect()))
+
+    def set_title(self, title: str) -> None:
+        if title != self._title:
+            self._title = title
+            self.update()
 
     def set_markers(self, markers: list[tuple[float, str]]) -> None:
         """Event markers (absolute seconds). Repaints if the list changed, so a
@@ -522,7 +565,11 @@ class WavePane(QWidget):
                    QPointF(self._hover_x, plot.bottom()))
 
         p.setFont(self._font)
-        text = f"t = {t:.2f} s   {value:.0f} mV"
+        text = f"t = {t:.2f} s   {value:.{self._decimals}f} {self._unit}"
+        if self._hover_extra is not None:
+            extra = self._hover_extra(value)
+            if extra:
+                text += f"   {extra}"
         metrics = p.fontMetrics()
         width = metrics.horizontalAdvance(text) + 12
         box = QRectF(plot.left() + 6, plot.top() + 6, width, 18)
@@ -630,7 +677,7 @@ class WavePane(QWidget):
         p.translate(14, plot.center().y())
         p.rotate(-90)
         p.drawText(QRectF(-plot.height() / 2, -12, plot.height(), 16),
-                   int(Qt.AlignmentFlag.AlignCenter), "Amplitude (mV)")
+                   int(Qt.AlignmentFlag.AlignCenter), self._y_label)
         p.restore()
 
     def paintEvent(self, event) -> None:
@@ -782,7 +829,10 @@ class MainWindow(QMainWindow):
         self._centers = {"emg": None, "ppg": None, "eda": None}
         # Effective span per pane: the selected zoom is an upper bound, each
         # channel is clamped so its own waveform always fits.
-        self._spans = {key: BASE_SPAN_MV for key in ("emg", "ppg", "eda")}
+        self._spans = {key: BASE_SPANS[key] for key in ("emg", "ppg", "eda")}
+        # 1x span hint for EDA; tightened to the observed conductance range on
+        # the first fit (see _apply_levels/_autofit).
+        self._eda_base_span = BASE_SPAN_US
         self._applied = {key: (None, None) for key in ("emg", "ppg", "eda")}
         self._status_t = 0.0
         self._paused = False
@@ -859,7 +909,12 @@ class MainWindow(QMainWindow):
         self.panes = {
             "emg": WavePane("EMG 1 kHz", "#4fc3f7", BASE_SPAN_MV),
             "ppg": WavePane("PPG 100 Hz", "#ef5350", BASE_SPAN_MV),
-            "eda": WavePane("EDA 100 Hz (smoothed)", "#9ccc65", BASE_SPAN_MV),
+            # EDA comes from the I2C skin-conductance board: conductance in
+            # uS, hover shows the impedance equivalent (Z = 1 / G).
+            "eda": WavePane("EDA 100 Hz (smoothed) · skin conductance",
+                            "#9ccc65", BASE_SPAN_US,
+                            unit="µS", y_label="Conductance (µS)",
+                            decimals=1, hover_extra=impedance_text),
         }
         for pane in self.panes.values():
             layout.addWidget(pane, 1)
@@ -954,16 +1009,18 @@ class MainWindow(QMainWindow):
         self._paused_end_s = max(0.0, latest - delay)
 
     @staticmethod
-    def _range_mv(values: np.ndarray) -> tuple[float, float]:
-        """Robust min/max in mV: ignores the extreme 0.5 % on both ends."""
-        mv = values * MV_PER_COUNT
-        return float(np.percentile(mv, 0.5)), float(np.percentile(mv, 99.5))
+    def _range_phys(values: np.ndarray, key: str) -> tuple[float, float]:
+        """Robust min/max in the channel's display unit: ignores the extreme
+        0.5 % on both ends."""
+        phys = values * CHANNEL_SCALE[key]
+        return float(np.percentile(phys, 0.5)), float(np.percentile(phys, 99.5))
 
     @staticmethod
-    def _extent_mv(values: np.ndarray) -> tuple[float, float]:
-        """Full min/max in mV, used when fitting so nothing is clipped."""
-        mv = values * MV_PER_COUNT
-        return float(mv.min()), float(mv.max())
+    def _extent_phys(values: np.ndarray, key: str) -> tuple[float, float]:
+        """Full min/max in the channel's display unit, used when fitting so
+        nothing is clipped."""
+        phys = values * CHANNEL_SCALE[key]
+        return float(phys.min()), float(phys.max())
 
     def _center_now(self) -> None:
         end_s = self._paused_end_s if self._paused else self.bufs.emg.total / EMG_FS
@@ -972,7 +1029,7 @@ class MainWindow(QMainWindow):
             values, _ = self._channel_view(key, end_s)
             views[key] = values
             if values.size:
-                lo, hi = self._range_mv(values)
+                lo, hi = self._range_phys(values, key)
                 self._centers[key] = (lo + hi) / 2
         self._apply_levels(views, force=True)
 
@@ -990,17 +1047,22 @@ class MainWindow(QMainWindow):
         self._fitting = True
         try:
             end_s = self._paused_end_s if self._paused else self.bufs.emg.total / EMG_FS
-            requested = BASE_SPAN_MV / self.zoom
             views = {}
             for key in self.panes:
                 values, _ = self._channel_view(key, end_s)
                 views[key] = values
                 if not values.size:
                     continue
-                lo, hi = self._extent_mv(values)
+                lo, hi = self._extent_phys(values, key)
                 self._centers[key] = (lo + hi) / 2
                 needed = max(hi - lo, 1.0) * 1.10
-                self._spans[key] = max(requested, needed)
+                # 1x covers each channel's own full scale (mV for the ADC
+                # channels, the observed range for the EDA board).
+                base = self._eda_base_span if key == "eda" else BASE_SPANS[key]
+                if key == "eda":
+                    base = min(BASE_SPAN_US, max(EDA_MIN_SPAN_US, needed))
+                    self._eda_base_span = base
+                self._spans[key] = max(base / self.zoom, needed)
             self._apply_levels(views, force=True)
         finally:
             self._fitting = False
@@ -1189,8 +1251,15 @@ class MainWindow(QMainWindow):
             values = views[key]
             if values.size and self._centers[key] is None:
                 # Initial centring only; no automatic tracking afterwards.
-                lo, hi = self._range_mv(values)
+                lo, hi = self._range_phys(values, key)
                 self._centers[key] = (lo + hi) / 2
+                if key == "eda":
+                    # First EDA data: fit the span to the actual conductance
+                    # instead of leaving the trace pinned to the 100 uS scale.
+                    need = max(hi - lo, 1.0) * 1.3
+                    self._eda_base_span = min(BASE_SPAN_US,
+                                              max(EDA_MIN_SPAN_US, need))
+                    self._spans[key] = max(self._eda_base_span / self.zoom, need)
 
             center = self._centers[key] if self._centers[key] is not None else 0.0
             span = self._spans[key]
@@ -1285,6 +1354,14 @@ class MainWindow(QMainWindow):
 
         self._apply_levels(views)
 
+        # Surface a missing EDA board in the pane itself: a flat 0 uS line is
+        # otherwise indistinguishable from a genuinely open electrode pair.
+        with self.bufs.lock:
+            eda_absent = self.bufs.eda_absent
+        self.panes["eda"].set_title(
+            "EDA 100 Hz (smoothed) · skin conductance"
+            + (" · no board detected" if eda_absent else ""))
+
         # ---- prepare (smooth/decimate/align) and hand the samples to the panes
         for key, pane in self.panes.items():
             values = views[key]
@@ -1292,13 +1369,14 @@ class MainWindow(QMainWindow):
                 continue
             fs = {"emg": EMG_FS, "ppg": PPG_FS, "eda": EDA_FS}[key]
             values, fs_eff, start_s = self._prepare_trace(values, starts[key], fs, key)
-            pane.set_trace(values * MV_PER_COUNT, fs_eff, start_s)
+            pane.set_trace(values * CHANNEL_SCALE[key], fs_eff, start_s)
 
         # ---- status line
         with self.bufs.lock:
             frames = self.bufs.frames
             bench = self.bufs.bench
             saturated = self.bufs.saturated
+            eda_absent = self.bufs.eda_absent
             rate = self.bufs.emg_rate
             lost = self.bufs.lost
 
@@ -1310,9 +1388,11 @@ class MainWindow(QMainWindow):
             loss_pct = 100.0 * lost / max(1, frames + lost)
             mode = "bench" if bench else "live"
             sat_text = " | saturated" if saturated else ""
+            eda_text = " | EDA: no board" if eda_absent else ""
             stop_text = " | stopped" if self._device_stopped else ""
             self.status.setText(
-                f"{mode} | {rate:5.0f} Hz | frames {frames} | loss {loss_pct:4.1f}%{sat_text}{stop_text}"
+                f"{mode} | {rate:5.0f} Hz | frames {frames} | loss {loss_pct:4.1f}%"
+                f"{sat_text}{eda_text}{stop_text}"
             )
 
     def closeEvent(self, event) -> None:

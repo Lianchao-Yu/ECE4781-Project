@@ -19,19 +19,18 @@ menu "BME acquisition"
     config BME_I2C_SDA_GPIO
         int "EDA I2C SDA pin"
         range 0 48
-        default 3
+        default 8
         help
             SDA pin of the I2C bus that carries the TLA2022-based EDA
-            skin-conductance board.
+            skin-conductance board. GPIO8/GPIO9 are the conventional
+            ESP32-S3 I2C pair; both are plain I/O pins on the S3.
 
     config BME_I2C_SCL_GPIO
         int "EDA I2C SCL pin"
         range 0 48
-        default 46
+        default 9
         help
-            SCL pin of the EDA I2C bus. GPIO46 is a strapping pin: keep the
-            bus idling high at reset (the board's onboard pull-ups do this)
-            and avoid tying it low at power-up.
+            SCL pin of the EDA I2C bus (see the SDA help above).
 
     config BME_I2C_EDA_ADDR
         hex "EDA board I2C address"
