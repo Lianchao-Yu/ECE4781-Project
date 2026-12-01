@@ -107,10 +107,15 @@ def impedance_text(value_us: float) -> str | None:
 CMD_START = b"\x01"
 CMD_STOP = b"\x00"
 
-BG_COLOR = QColor("#1b1b1f")
-GRID_COLOR = QColor(255, 255, 255, 26)
-AXIS_COLOR = QColor("#9a9aa8")
-TITLE_COLOR = QColor("#d8d8de")
+BG_COLOR = QColor("#ffffff")
+GRID_COLOR = QColor(0, 0, 0, 26)
+AXIS_COLOR = QColor("#66666f")
+TITLE_COLOR = QColor("#1e1e24")
+BORDER_COLOR = QColor(0, 0, 0, 45)
+HOVER_BOX_COLOR = QColor(255, 255, 255, 220)
+HOVER_LINE_COLOR = QColor(0, 0, 0, 80)
+MARKER_BOX_COLOR = QColor(255, 255, 255, 225)
+MARKER_TEXT_COLOR = QColor("#a35f00")
 
 # ---------------------------------------------------------------- ring buffer
 
@@ -544,8 +549,8 @@ class WavePane(QWidget):
             width = metrics.horizontalAdvance(text) + 12
             x0 = min(max(x - width / 2, plot.left() + 4), plot.right() - width - 4)
             box = QRectF(x0, plot.top() + 6, width, 18)
-            p.fillRect(box, QColor(0, 0, 0, 190))
-            p.setPen(QColor(255, 179, 71))
+            p.fillRect(box, MARKER_BOX_COLOR)
+            p.setPen(MARKER_TEXT_COLOR)
             p.drawText(box, int(Qt.AlignmentFlag.AlignCenter), text)
             return
 
@@ -560,7 +565,7 @@ class WavePane(QWidget):
         idx = max(0, min(idx, self._values.size - 1))
         value = float(self._values[idx])
 
-        p.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt.PenStyle.DashLine))
+        p.setPen(QPen(HOVER_LINE_COLOR, 1, Qt.PenStyle.DashLine))
         p.drawLine(QPointF(self._hover_x, plot.top()),
                    QPointF(self._hover_x, plot.bottom()))
 
@@ -573,7 +578,7 @@ class WavePane(QWidget):
         metrics = p.fontMetrics()
         width = metrics.horizontalAdvance(text) + 12
         box = QRectF(plot.left() + 6, plot.top() + 6, width, 18)
-        p.fillRect(box, QColor(0, 0, 0, 160))
+        p.fillRect(box, HOVER_BOX_COLOR)
         p.setPen(AXIS_COLOR)
         p.drawText(box, int(Qt.AlignmentFlag.AlignCenter), text)
 
@@ -708,7 +713,7 @@ class WavePane(QWidget):
             value += step
         p.restore()
 
-        p.setPen(QPen(QColor(255, 255, 255, 40), 1))
+        p.setPen(QPen(BORDER_COLOR, 1))
         p.drawRect(plot)
 
         # Time labels move with the stream, so their strip is refreshed every
@@ -1239,13 +1244,37 @@ class MainWindow(QMainWindow):
         # (each bin spans a large range) and triples the paint cost.
         return trimmed.mean(axis=1), fs / factor, start_s
 
+    def _grow_to_fit(self, key: str, values: np.ndarray) -> None:
+        """Expand one pane when its signal leaves the box.
+
+        Spans are otherwise fixed by the zoom control so the trace cannot
+        breathe while it scrolls. Growth is one-way and only happens when a
+        sample would actually be clipped; Detail / Zoom / Center re-fit the
+        panes from scratch, so they can still shrink again.
+        """
+        center = self._centers[key] if self._centers[key] is not None else 0.0
+        span = self._spans[key]
+        lo = center - span / 2.0
+        hi = center + span / 2.0
+        vmin, vmax = self._extent_phys(values, key)
+        if vmin >= lo and vmax <= hi:
+            return
+        # 5 % headroom keeps the trace off the border, where it would trigger
+        # another growth on the very next frame.
+        new_lo = min(lo, vmin)
+        new_hi = max(hi, vmax)
+        pad = max((new_hi - new_lo) * 0.05, 1e-9)
+        self._centers[key] = (new_lo + new_hi) / 2.0
+        self._spans[key] = (new_hi - new_lo) + 2.0 * pad
+
     def _apply_levels(self, views: dict[str, np.ndarray], force: bool = False) -> None:
-        """Apply the fixed Y level; the centre only moves when the user asks.
+        """Apply the Y level; the centre only moves when the user asks.
 
         Unlike a typical auto-range plot, the span is decided by the zoom
         control (clamped per pane in `_autofit`) and the centre only changes on
         Center / zoom / detail, so the trace does not drift vertically while it
-        scrolls.
+        scrolls. The one exception is overflow: when a sample leaves the box
+        the pane grows just enough to show it (see `_grow_to_fit`).
         """
         for key, pane in self.panes.items():
             values = views[key]
@@ -1260,6 +1289,9 @@ class MainWindow(QMainWindow):
                     self._eda_base_span = min(BASE_SPAN_US,
                                               max(EDA_MIN_SPAN_US, need))
                     self._spans[key] = max(self._eda_base_span / self.zoom, need)
+
+            if values.size:
+                self._grow_to_fit(key, values)
 
             center = self._centers[key] if self._centers[key] is not None else 0.0
             span = self._spans[key]
