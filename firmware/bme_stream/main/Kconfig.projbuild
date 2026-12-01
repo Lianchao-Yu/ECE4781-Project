@@ -16,12 +16,28 @@ menu "BME acquisition"
         help
             ADC1 pin that receives the PPG front-end output (ADC1_CH4).
 
-    config BME_GPIO_EDA
-        int "EDA input pin (ADC1, GPIO1-GPIO10)"
-        range 1 10
-        default 6
+    config BME_I2C_SDA_GPIO
+        int "EDA I2C SDA pin"
+        range 0 48
+        default 3
         help
-            ADC1 pin that receives the EDA front-end output (ADC1_CH5).
+            SDA pin of the I2C bus that carries the TLA2022-based EDA
+            skin-conductance board.
+
+    config BME_I2C_SCL_GPIO
+        int "EDA I2C SCL pin"
+        range 0 48
+        default 46
+        help
+            SCL pin of the EDA I2C bus. GPIO46 is a strapping pin: keep the
+            bus idling high at reset (the board's onboard pull-ups do this)
+            and avoid tying it low at power-up.
+
+    config BME_I2C_EDA_ADDR
+        hex "EDA board I2C address"
+        default 0x48
+        help
+            0x48 with the board's ADDR jumper open, 0x49 when closed.
 
     config BME_BENCH_MODE
         bool "Bench mode (inputs left floating, no sensors attached)"

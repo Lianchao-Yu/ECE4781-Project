@@ -12,20 +12,20 @@ a short chime and marks that instant on the waveforms.
 |---|---|---|
 | GPIO4 | EMG front-end output | ADC1 channel 3 |
 | GPIO5 | PPG front-end output | ADC1 channel 4 |
-| GPIO6 | EDA front-end output | ADC1 channel 5 |
+| GPIO3 | EDA board **SDA** | I2C data |
+| GPIO46 | EDA board **SCL** | I2C clock (strapping pin, keep idling high) |
 | GPIO15 | MAX98357A **BCLK** | I2S bit clock |
 | GPIO16 | MAX98357A **LRC** | I2S word select |
 | GPIO17 | MAX98357A **DIN** | I2S data |
 | GPIO18 | Button → GND | plays the chime, active low |
 | GND | all grounds | common ground |
 
-### Analog inputs (EMG / PPG / EDA)
+### Analog inputs (EMG / PPG)
 
 | Channel | ESP32-S3 | ADC1 | Sample rate |
 |---|---|---|---|
 | EMG | GPIO4 | CH3 | 1 kHz |
 | PPG | GPIO5 | CH4 | 100 Hz |
-| EDA | GPIO6 | CH5 | 100 Hz |
 
 - Input range **0–3.1 V** with 12 dB attenuation. Never exceed 3.3 V.
 - Connect the analog front-end ground to the board GND.
@@ -33,6 +33,32 @@ a short chime and marks that instant on the waveforms.
   the BLE link and the viewer without sensors.
 - The firmware only uses ADC1 (ADC2 is unavailable while Wi-Fi is active).
 - Change pins in `menuconfig → BME acquisition`.
+
+### EDA: I2C skin-conductance board
+
+EDA is **not** sampled by the internal ADC. It comes from a TLA2022-based
+skin-conductance board (0.5 V constant-voltage excitation, OPA2333
+transimpedance) over I2C:
+
+| EDA board | ESP32-S3 |
+|---|---|
+| SDA | GPIO3 |
+| SCL | GPIO46 |
+| VCC | 3V3 (board accepts 3.3–5 V) |
+| GND | GND |
+
+- I2C address **0x48** by default, **0x49** with the ADDR jumper closed
+  (`menuconfig → BME acquisition → EDA board I2C address`).
+- The board's onboard pull-ups keep GPIO46 high at reset, which its strapping
+  state expects — just don't tie it low while powering up.
+- Output is **absolute conductance in units of 0.01 µS** (±100 µS fits the
+  int16 frame field); resolution ≈ 0.05 µS per sample, host-side low-pass
+  smooths further.
+- Without the board attached the firmware logs one warning and streams a
+  flat 0 instead of EDA data.
+- The board also has a 100 kΩ 0.1 % calibration jumper (10.00 µS) for a
+  one-point self-check: short the electrode leads across it and the plot
+  should read ~1000.
 
 ### Audio: MAX98357A
 

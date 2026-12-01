@@ -1,12 +1,14 @@
 /*
- * ESP32-S3 built-in ADC acquisition.
+ * EMG/PPG come from the ESP32-S3 built-in ADC (ADC1), sampled at 1 kHz and
+ * decimated 10:1. EDA is different: it is read from the TLA2022-based
+ * skin-conductance board over I2C (see eda_tla2022.c/h), so no ADC pin is
+ * spent on it anymore.
  *
- * Three ADC1 inputs are sampled at 1 kHz and PPG/EDA are decimated 10:1.
- *
- * Default pins (GPIO4 / GPIO5 / GPIO6) are left unconnected on the bench, so
- * the readings are the random values a floating ADC pin produces. That is
- * enough to validate the whole chain without any sensor or signal generator:
- * every frame carries non-zero, changing data and the host can plot it.
+ * Default EMG/PPG pins (GPIO4 / GPIO5) are left unconnected on the bench, so
+ * those readings are the random values a floating ADC pin produces. That is
+ * enough to validate the whole chain without any sensor or signal
+ * generator: every frame carries non-zero, changing data and the host can
+ * plot it.
  *
  * When real front-ends are ready, wire their outputs to the same pins (or
  * change them in menuconfig). No host-side code needs to change.
@@ -18,6 +20,7 @@
 #include "sensor_source.h"
 
 #include "bme_protocol.h"
+#include "eda_tla2022.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 
@@ -26,7 +29,6 @@ static const char *TAG = "sensor_adc";
 static adc_oneshot_unit_handle_t s_unit;
 static adc_channel_t s_ch_emg;
 static adc_channel_t s_ch_ppg;
-static adc_channel_t s_ch_eda;
 static uint32_t s_tick;
 static bool s_bench;
 
@@ -73,7 +75,6 @@ void sensor_init(void)
 
     ESP_ERROR_CHECK(gpio_to_adc1_channel(CONFIG_BME_GPIO_EMG, &s_ch_emg));
     ESP_ERROR_CHECK(gpio_to_adc1_channel(CONFIG_BME_GPIO_PPG, &s_ch_ppg));
-    ESP_ERROR_CHECK(gpio_to_adc1_channel(CONFIG_BME_GPIO_EDA, &s_ch_eda));
 
     adc_oneshot_unit_init_cfg_t unit_cfg = {
         .unit_id = ADC_UNIT_1,
@@ -87,12 +88,13 @@ void sensor_init(void)
     };
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_unit, s_ch_emg, &chan_cfg));
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_unit, s_ch_ppg, &chan_cfg));
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_unit, s_ch_eda, &chan_cfg));
 
-    ESP_LOGI(TAG, "ADC1 inputs: EMG=GPIO%d (CH%d) PPG=GPIO%d (CH%d) EDA=GPIO%d (CH%d)%s",
+    eda_tla2022_init();
+
+    ESP_LOGI(TAG, "ADC1 inputs: EMG=GPIO%d (CH%d) PPG=GPIO%d (CH%d)%s | EDA via I2C (%s)",
              CONFIG_BME_GPIO_EMG, (int)s_ch_emg, CONFIG_BME_GPIO_PPG, (int)s_ch_ppg,
-             CONFIG_BME_GPIO_EDA, (int)s_ch_eda,
-             CONFIG_BME_BENCH_MODE ? " [bench mode, inputs floating]" : "");
+             CONFIG_BME_BENCH_MODE ? " [bench mode, inputs floating]" : "",
+             eda_tla2022_ready() ? "board found" : "no board, holding zero");
 }
 
 bool sensor_bench_mode(void)
@@ -117,9 +119,9 @@ void sensor_read(sensor_sample_t *out)
 
     out->eda_new = (s_tick % (BME_EMG_RATE_HZ / BME_EDA_RATE_HZ)) == 0;
     if (out->eda_new) {
-        read_channel(s_ch_eda, &raw);
-        out->eda = raw_to_sample(raw);
-        out->saturated = out->saturated || (!s_bench && (raw <= 2 || raw >= 4093));
+        bool overrange = false;
+        eda_tla2022_read(&out->eda, &overrange);
+        out->saturated = out->saturated || overrange;
     }
 
     s_tick++;
