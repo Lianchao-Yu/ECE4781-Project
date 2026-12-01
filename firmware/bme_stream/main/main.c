@@ -10,6 +10,7 @@
 #include "bme_protocol.h"
 #include "ble_bme.h"
 #include "audio_control.h"
+#include "haptic_drv2605.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -20,6 +21,16 @@
 static const char *TAG = "bme_stream";
 
 #define STATS_INTERVAL_US (5 * 1000 * 1000)
+
+/* One press = chime (started by audio_control) + haptic tick + BLE event.
+ * Runs in the button task, so keep it short. */
+static void on_button_press(uint32_t uptime_ms)
+{
+#if CONFIG_BME_HAPTIC_ENABLE
+    haptic_play((uint8_t)CONFIG_BME_HAPTIC_EFFECT);
+#endif
+    ble_bme_notify_button(uptime_ms);
+}
 
 /*
  * Poll the acquisition source on a 1 kHz beat and send one frame per 10 EMG
@@ -116,10 +127,14 @@ void app_main(void)
     ESP_LOGI(TAG, "acquisition source: internal ADC (%s)",
              sensor_bench_mode() ? "bench mode, inputs floating" : "sensors connected");
 
+#if CONFIG_BME_HAPTIC_ENABLE
+    haptic_init();
+#endif
+
     /* Audio add-on: I2S amplifier + button. The press is forwarded to the BLE
      * layer through a callback, so the audio module stays independent. */
     ble_bme_init();
-    audio_control_init(ble_bme_notify_button);
+    audio_control_init(on_button_press);
 
     /* Sampling runs on core 1; the BLE host task stays on core 0. */
     BaseType_t ok = xTaskCreatePinnedToCore(sample_task, "sampler", 4096, NULL, 6, NULL, 1);

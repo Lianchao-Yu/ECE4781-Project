@@ -1,21 +1,22 @@
 /*
- * EDA skin-conductance board over I2C.
+ * EDA skin-conductance board (ProtoCentral tinyGSR, v2/v3) over I2C.
  *
- * The front-end is an external open-source board built around the TI
- * TLA2022 12-bit delta-sigma ADC. It applies a 0.5 V constant-voltage
- * excitation to the skin and converts the resulting current with a
- * 39.2 kOhm transimpedance stage (OPA2333), so the differential
- * AIN0-AIN1 voltage is directly proportional to conductance:
+ * The tinyGSR is an open-source board built around the TI TLA2022 12-bit
+ * delta-sigma ADC. It applies a 0.5007 V constant-voltage excitation to the
+ * skin and converts the resulting current with a 39.2 kOhm transimpedance
+ * stage (OPA2333), read differentially as AIN0-AIN1:
  *
- *     V_adc = 0.5 V * G * 39.2 kOhm = 19600 * G  [V, S]
+ *     G[uS] = V_diff / (0.5007 V * 39.2 kOhm) * 1e6
  *
- * The TLA2022 runs continuously at 920 SPS with the +/-2.048 V PGA
- * (1 LSB = 1 mV), which gives ~0.051 uS per LSB before host-side
- * averaging. The output of eda_tla2022_read() is conductance in
- * units of 0.01 uS (centimicrosiemens), so ~100 uS of full scale
- * maps cleanly onto the int16 frame field.
+ * The ADC runs continuously at 128 SPS with the +/-2.048 V PGA
+ * (1 LSB = 1 mV = 0.05095 uS), so the full scale is about 0..104 uS.
+ * The output of eda_tla2022_read() is conductance in units of 0.01 uS
+ * (centimicrosiemens) to fit the int16 frame field; negative readings are
+ * clamped to 0 like the vendor library does.
  *
- * I2C address: 0x48 by default, 0x49 with the ADDR jumper closed.
+ * I2C address: 0x48 on v2/v3 (ADDR strapped to GND), 0x49 on the original
+ * v1 (ADDR to VDD), or 0x4B when ADDR is tied to SCL. The driver probes
+ * all three, so a moved strap or a legacy board still works.
  */
 #pragma once
 

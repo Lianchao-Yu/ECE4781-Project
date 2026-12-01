@@ -36,9 +36,11 @@ a short chime and marks that instant on the waveforms.
 
 ### EDA: I2C skin-conductance board
 
-EDA is **not** sampled by the internal ADC. It comes from a TLA2022-based
-skin-conductance board (0.5 V constant-voltage excitation, OPA2333
-transimpedance) over I2C:
+EDA is **not** sampled by the internal ADC. It comes from the
+[ProtoCentral tinyGSR](https://github.com/Protocentral/protocentral_tinygsr_arduino)
+board (0.5007 V constant-voltage excitation, OPA2333 transimpedance, TI
+TLA2022 ADC) over I2C. The DRV2605L haptic driver uses the same bus
+(address 0x5A, see below):
 
 | EDA board | ESP32-S3 |
 |---|---|
@@ -47,9 +49,10 @@ transimpedance) over I2C:
 | VCC | 3V3 (board accepts 3.3–5 V) |
 | GND | GND |
 
-- I2C address **0x48** by default, **0x49** with the ADDR jumper closed
+- I2C address: **0x48** on tinyGSR v2/v3 (ADDR → GND), **0x49** on the
+  original v1 (ADDR → VDD), **0x4B** when ADDR is tied to SCL
   (`menuconfig → BME acquisition → EDA board I2C address`). The firmware
-  tries both and logs an empty-bus warning if neither answers.
+  probes all three and logs a bus scan if none answers.
 - GPIO8/GPIO9 are the conventional ESP32-S3 I2C pair and are plain I/O pins
   (unlike GPIO3/GPIO46, which are strapping pins and on some boards are
   pulled low at reset).
@@ -57,14 +60,43 @@ transimpedance) over I2C:
   SDA/SCL to a dead rail, so the bus reads low and no address answers.
   The boot log prints the raw idle levels (`SDA=1 SCL=1` means the wiring
   is good).
-- Output is **absolute conductance in units of 0.01 µS** (±100 µS fits the
-  int16 frame field); resolution ≈ 0.05 µS per sample, host-side low-pass
-  smooths further.
+- The ADC is configured exactly like the vendor library: AIN0–AIN1
+  differential, ±2.048 V PGA, continuous **128 SPS**. One count = 1 mV =
+  **0.05095 µS**, full scale ≈ 0..104 µS. Negative readings are clamped to
+  0 (no-contact = 0 µS).
+- Output is **absolute conductance in units of 0.01 µS** (0.0509 µS per
+  count), so 10.00 µS ≈ 1000 in the frame; the host applies a 0.25 s
+  moving average.
 - Without the board attached the firmware logs one warning and streams a
-  flat 0 instead of EDA data.
+  flat 0 instead of EDA data; the viewer labels the pane "no board detected".
 - The board also has a 100 kΩ 0.1 % calibration jumper (10.00 µS) for a
   one-point self-check: short the electrode leads across it and the plot
   should read ~1000.
+
+### Haptics: DRV2605L
+
+The Adafruit DRV2605L breakout shares the EDA I²C bus (same GPIO8/GPIO9
+wires, address **0x5A**). Every button press plays one waveform effect
+together with the chime.
+
+| DRV2605L | ESP32-S3 |
+|---|---|
+| VIN | 3V3 (the board also accepts 5 V) |
+| GND | GND |
+| SDA | GPIO8 |
+| SCL | GPIO9 |
+| Motor | ERM/LRA on the screw terminal or JST |
+
+- Effect number, actuator type (ERM/LRA) and the I²C address live in
+  `menuconfig → BME haptics (DRV2605L)`. Default: ERM, effect 47
+  ("Buzz 1", ~1 s, matching the chime).
+- ERM runs on the built-in TS2200 library in open-loop mode, so no motor
+  calibration is needed. LRA uses library 6 with the standard 200 Hz
+  open-loop period.
+- Without the board attached the firmware logs one warning and everything
+  else (chime, BLE, EDA) keeps working.
+- The press handler is in `main.c` (`on_button_press`): haptic trigger,
+  then the BLE button event; `audio_control` starts the chime independently.
 
 ### Audio: MAX98357A
 

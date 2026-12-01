@@ -55,3 +55,44 @@ menu "BME acquisition"
             amplifier and speaker can be checked without pressing the button.
 
 endmenu
+
+menu "BME haptics (DRV2605L)"
+
+    config BME_HAPTIC_ENABLE
+        bool "Vibrate on button press (DRV2605L over I2C)"
+        default y
+        help
+            Plays one DRV2605L waveform effect together with the chime when
+            the button is pressed. The haptic driver shares the EDA I2C bus
+            (GPIO8/GPIO9) at address 0x5A.
+
+    config BME_HAPTIC_I2C_ADDR
+        hex "DRV2605L I2C address"
+        default 0x5A
+        help
+            The DRV2605L has a fixed 7-bit address of 0x5A.
+
+    config BME_HAPTIC_EFFECT
+        int "Waveform effect number (1-123)"
+        range 1 123
+        default 47
+        help
+            Effect from the selected waveform library. In the default ERM
+            library 1 is a strong click, 14 a strong buzz and 47 a one-second
+            buzz (matches the 1.3 s chime).
+
+    choice BME_HAPTIC_ACTUATOR
+        prompt "Actuator type"
+        default BME_HAPTIC_ACTUATOR_ERM
+        help
+            ERM is the eccentric-rotating-mass motor shipped with the
+            Adafruit breakout; LRA needs a linear resonant actuator.
+
+        config BME_HAPTIC_ACTUATOR_ERM
+            bool "ERM (eccentric rotating mass)"
+
+        config BME_HAPTIC_ACTUATOR_LRA
+            bool "LRA (linear resonant actuator)"
+    endchoice
+
+endmenu
