@@ -27,7 +27,7 @@ static const char *TAG = "bme_stream";
 static void on_button_press(uint32_t uptime_ms)
 {
 #if CONFIG_BME_HAPTIC_ENABLE
-    haptic_play((uint8_t)CONFIG_BME_HAPTIC_EFFECT);
+    haptic_vibrate(CONFIG_BME_HAPTIC_DURATION_MS);
 #endif
     ble_bme_notify_button(uptime_ms);
 }

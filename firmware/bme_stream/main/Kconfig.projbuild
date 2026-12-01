@@ -72,14 +72,21 @@ menu "BME haptics (DRV2605L)"
         help
             The DRV2605L has a fixed 7-bit address of 0x5A.
 
-    config BME_HAPTIC_EFFECT
-        int "Waveform effect number (1-123)"
-        range 1 123
-        default 47
+    config BME_HAPTIC_DURATION_MS
+        int "Vibration duration (ms)"
+        range 100 60000
+        default 10000
         help
-            Effect from the selected waveform library. In the default ERM
-            library 1 is a strong click, 14 a strong buzz and 47 a one-second
-            buzz (matches the 1.3 s chime).
+            How long the motor runs after a press. The DRV2605L is driven in
+            RTP (real-time playback) mode, so the duration is set by firmware
+            and is not limited to the built-in ROM waveform lengths.
+
+    config BME_HAPTIC_AMPLITUDE
+        int "Vibration amplitude (0-127)"
+        range 0 127
+        default 127
+        help
+            RTP drive value written to the motor: 0 = off, 127 = full drive.
 
     choice BME_HAPTIC_ACTUATOR
         prompt "Actuator type"
