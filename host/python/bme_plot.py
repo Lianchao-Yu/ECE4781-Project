@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import csv
 import gc
 import math
+import os
 import queue
 import struct
 import sys
@@ -22,14 +24,16 @@ import time
 from dataclasses import dataclass, field
 
 import numpy as np
-from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QLineF, QPointF, QRectF, QStandardPaths, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -865,7 +869,11 @@ class MainWindow(QMainWindow):
         self.btn_stop = QPushButton("Stop sampling")
         self.btn_stop.setCheckable(True)
         self.btn_clear = QPushButton("Clear")
-        for b in (self.btn_connect, self.btn_disconnect, self.btn_stop, self.btn_clear):
+        self.btn_export = QPushButton("Export CSV")
+        self.btn_export.setToolTip(
+            "Save the buffered history (up to 60 s) as a CSV table")
+        for b in (self.btn_connect, self.btn_disconnect, self.btn_stop,
+                  self.btn_clear, self.btn_export):
             bar.addWidget(b)
         self.status = QLabel("Not connected")
         # A fixed width keeps the toolbar from re-laying out whenever the
@@ -941,6 +949,7 @@ class MainWindow(QMainWindow):
         self.btn_connect.clicked.connect(self.ble.connect)
         self.btn_disconnect.clicked.connect(self.ble.disconnect)
         self.btn_clear.clicked.connect(self._clear)
+        self.btn_export.clicked.connect(self._export_csv)
         self.btn_latest.clicked.connect(lambda: self.slider.setValue(1000))
         self.slider.valueChanged.connect(self._on_slider)
         self.btn_center.clicked.connect(self._center_now)
@@ -1168,6 +1177,88 @@ class MainWindow(QMainWindow):
         self._play_pos = 0.0
         self._rate_est = EMG_FS
         self.slider.setValue(1000)
+
+    # ---- CSV export
+
+    def _export_csv(self) -> None:
+        """Save the buffered history (up to 60 s) as a CSV table."""
+        name = time.strftime("bme_%Y%m%d_%H%M%S.csv")
+        documents = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation)
+        start_path = os.path.join(documents, name) if documents else name
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export buffered data", start_path, "CSV files (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+
+        emg, ppg, eda, first_sample = self._snapshot_history()
+        if emg.size == 0:
+            QMessageBox.information(self, "Export CSV",
+                                    "No data has been received yet.")
+            return
+        try:
+            rows = self._write_csv(path, emg, ppg, eda, first_sample)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed",
+                                f"Could not write the file:\n{exc}")
+            return
+        self._log(f"Exported {rows} samples ({rows / EMG_FS:.1f} s) to {path}")
+
+    def _snapshot_history(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+        """Copy the newest common history of all three channels.
+
+        EMG runs at 1 kHz while PPG/EDA run at 100 Hz, so the slice is cut to
+        a whole number of 10-sample frames and the three arrays start at the
+        same instant. The copy happens under the buffer lock; the file itself
+        is written afterwards without blocking the BLE thread.
+        """
+        with self.bufs.lock:
+            frames = min(self.bufs.ppg.count, self.bufs.eda.count,
+                         self.bufs.emg.count // 10)
+            if frames > 0:
+                emg = self.bufs.emg.tail(frames * 10).copy()
+                ppg = self.bufs.ppg.tail(frames).copy()
+                eda = self.bufs.eda.tail(frames).copy()
+            else:
+                emg = np.empty(0, np.float32)
+                ppg = np.empty(0, np.float32)
+                eda = np.empty(0, np.float32)
+            first_sample = self.bufs.emg.total - emg.size
+        return emg, ppg, eda, first_sample
+
+    def _write_csv(self, path: str, emg: np.ndarray, ppg: np.ndarray,
+                   eda: np.ndarray, first_sample: int) -> int:
+        """Write one row per EMG sample, as in the web viewer's CSV.
+
+        PPG/EDA are sampled once per 10 EMG samples; their value is held for
+        that whole frame. Event markers land on the nearest row.
+        """
+        n = emg.size
+        emg_mv = emg * CHANNEL_SCALE["emg"]
+        ppg_mv = ppg * CHANNEL_SCALE["ppg"]
+        eda_us = eda * CHANNEL_SCALE["eda"]
+
+        marker_rows: dict[int, str] = {}
+        for t, label in self._markers:
+            row = int(round(t * EMG_FS)) - first_sample
+            if 0 <= row < n:
+                old = marker_rows.get(row)
+                marker_rows[row] = f"{old};{label}" if old else label
+
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["time_s", "emg_mv", "ppg_mv", "eda_us", "marker"])
+            for i in range(n):
+                writer.writerow([
+                    f"{(first_sample + i) / EMG_FS:.3f}",
+                    f"{emg_mv[i]:.3f}",
+                    f"{ppg_mv[i // 10]:.3f}",
+                    f"{eda_us[i // 10]:.3f}",
+                    marker_rows.get(i, ""),
+                ])
+        return n
 
     # ---- data access
 

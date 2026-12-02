@@ -178,6 +178,7 @@ Browser version (Chrome / Edge): `host\run_web.ps1`.
 | Stop sampling | stops acquisition; the program and the 60 s history stay alive, press `Resume sampling` to continue |
 | Window / Detail / Zoom | time span, display decimation, magnification (panes auto-fit so traces stay in view) |
 | Center | re-centres the panes |
+| Export CSV | save the buffered history (up to 60 s) as a table: `time_s, emg_mv, ppg_mv, eda_us, marker` |
 | Slider / Latest | freeze and review history / jump back to live |
 | Mouse hover | time and amplitude under the cursor |
 

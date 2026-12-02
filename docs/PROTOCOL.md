@@ -103,4 +103,6 @@ frame and logs a warning instead of sending truncated data.
   0.01 uS (100 uS full scale). Display it with a 0.2–0.5 s moving average;
   PPG can be shown raw. Skin impedance is Z = 1 / G (10 uS <-> 100 kOhm).
 - CSV recording expands each frame into 1 ms rows for EMG and holds the latest
-  PPG/EDA value for the whole frame.
+  PPG/EDA value for the whole frame. The web viewer writes raw counts; the
+  desktop viewer's Export CSV writes the same layout in physical units:
+  `time_s, emg_mv, ppg_mv, eda_us, marker`.
