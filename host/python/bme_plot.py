@@ -108,6 +108,86 @@ def impedance_text(value_us: float) -> str | None:
         return "Z = open"
     return f"Z = {1000.0 / value_us:.0f} kΩ"
 
+
+# Heart rate is estimated from this much newest PPG history; shorter windows
+# do not contain enough beats to be stable (HR shows "--" until then).
+HR_WINDOW_S = 12.0
+HR_MIN_S = 12.0
+
+
+def _moving_average(values: np.ndarray, window: int) -> np.ndarray:
+    """Edge-padded boxcar average, used to detrend the PPG before peaks."""
+    window = max(1, int(window))
+    pad = window // 2
+    padded = np.pad(values, (pad, window - 1 - pad), mode="edge")
+    return np.convolve(padded, np.ones(window, np.float32) / window, mode="valid")
+
+
+def _hr_from_peaks(values: np.ndarray, fs: float,
+                   baseline_s: float) -> float | None:
+    """One peak-detection pass; baseline_s sets the detrend cutoff."""
+    if values.size < int(fs * HR_MIN_S):
+        return None
+    y = values - _moving_average(values, int(fs * baseline_s))
+    y = y - y.mean()
+    std = float(y.std())
+    if std <= 1e-9:
+        return None
+    y /= std
+    # The pulse has a steep systolic upstroke, so the valid polarity has a
+    # positive skew. Empatica BVP and some PPG front ends are inverted.
+    if float(np.mean(y ** 3)) < 0.0:
+        y = -y
+
+    lo, hi = np.percentile(y, [1.0, 99.0])
+    level = 0.15 * float(hi - lo)
+    if level <= 0.0:
+        return None
+
+    candidates = np.flatnonzero((y[1:-1] > y[:-2]) & (y[1:-1] >= y[2:])) + 1
+    half = max(1, int(0.2 * fs))
+    peaks: list[int] = []
+    for i in candidates:
+        if y[i] < level:
+            continue
+        # Prominence above the local trough rejects baseline wobble.
+        trough = y[max(0, i - half): min(y.size, i + half + 1)].min()
+        if y[i] - trough < 0.5 * level:
+            continue
+        peaks.append(i)
+
+    min_gap = 0.33 * fs  # up to ~180 bpm
+    kept: list[int] = []
+    for i in peaks:
+        if kept and i - kept[-1] < min_gap:
+            if y[i] > y[kept[-1]]:
+                kept[-1] = i
+        else:
+            kept.append(i)
+    if len(kept) < 4:
+        return None
+    rr = np.diff(np.asarray(kept, np.float64)) / fs
+    rr = rr[(rr >= 0.33) & (rr <= 1.6)]
+    if rr.size < 3:
+        return None
+    return 60.0 / float(np.median(rr))
+
+
+def estimate_heart_rate(values: np.ndarray, fs: float) -> float | None:
+    """Median heart rate (bpm) from the newest PPG window.
+
+    Several baseline cutoffs are tried because the best one depends on the
+    pulse rate and on slow drift; the median keeps the estimate stable.
+    """
+    estimates = []
+    for baseline_s in (0.75, 1.5, 2.0):
+        hr = _hr_from_peaks(values, fs, baseline_s)
+        if hr is not None:
+            estimates.append(hr)
+    if not estimates:
+        return None
+    return float(np.median(estimates))
+
 CMD_START = b"\x01"
 CMD_STOP = b"\x00"
 
@@ -850,6 +930,10 @@ class MainWindow(QMainWindow):
         # Event markers: absolute time in seconds + label, shared by the panes.
         self._markers: list[tuple[float, str]] = []
         self._marker_q: "queue.Queue[float]" = queue.Queue()
+        # PPG heart rate: smoothed median of the last few estimates.
+        self._hr_bpm: float | None = None
+        self._hr_hist: collections.deque[float] = collections.deque(maxlen=5)
+        self._hr_t = 0.0
 
         self.window_s = 5.0
         self.detail = 16
@@ -965,7 +1049,7 @@ class MainWindow(QMainWindow):
         # ---- plots
         self.panes = {
             "emg": WavePane("EMG 1 kHz", "#4fc3f7", BASE_SPAN_MV),
-            "ppg": WavePane("PPG 100 Hz", "#ef5350", BASE_SPAN_MV),
+            "ppg": WavePane("PPG 100 Hz · HR --", "#ef5350", BASE_SPAN_MV),
             # EDA comes from the I2C skin-conductance board: conductance in
             # uS, hover shows the impedance equivalent (Z = 1 / G).
             "eda": WavePane("EDA 100 Hz (smoothed) · skin conductance",
@@ -1173,6 +1257,26 @@ class MainWindow(QMainWindow):
         if len(self._markers) > 200:
             self._markers = self._markers[-200:]
 
+    def _update_heart_rate(self) -> None:
+        """Refresh the PPG pane's heart-rate estimate twice a second."""
+        now = time.monotonic()
+        if now - self._hr_t < 0.5:
+            return
+        self._hr_t = now
+        with self.bufs.lock:
+            count = self.bufs.ppg.count
+            n = min(count, int(PPG_FS * HR_WINDOW_S))
+            values = (self.bufs.ppg.tail(n).copy() if n
+                      else np.empty(0, np.float32))
+        hr = estimate_heart_rate(values, PPG_FS)
+        if hr is None:
+            if count < int(PPG_FS * HR_MIN_S):
+                self._hr_hist.clear()
+                self._hr_bpm = None
+            return
+        self._hr_hist.append(hr)
+        self._hr_bpm = float(np.median(self._hr_hist))
+
     def _playhead_s(self, latest_s: float) -> float:
         """Smoothly advancing playback position, in seconds.
 
@@ -1237,6 +1341,10 @@ class MainWindow(QMainWindow):
                 self._marker_q.get_nowait()
             except queue.Empty:
                 break
+        self._hr_bpm = None
+        self._hr_hist.clear()
+        self._hr_t = 0.0
+        self.panes["ppg"].set_title("PPG 100 Hz · HR --")
         self._paused = False
         self._play_last_t = None
         self._play_pos = 0.0
@@ -1780,6 +1888,13 @@ class MainWindow(QMainWindow):
         self._drain_markers(latest_s)
         for pane in self.panes.values():
             pane.set_markers(self._markers)
+
+        # Heart rate is computed from the newest PPG samples, so it keeps
+        # updating while the visible window is scrolled back.
+        self._update_heart_rate()
+        hr_text = (f"HR {self._hr_bpm:.0f} bpm"
+                   if self._hr_bpm is not None else "HR --")
+        self.panes["ppg"].set_title(f"PPG 100 Hz · {hr_text}")
 
         # ---- fetch one window per channel and apply the fixed Y levels
         views = {}
