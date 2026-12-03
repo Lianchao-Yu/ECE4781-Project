@@ -121,6 +121,9 @@ HOVER_LINE_COLOR = QColor(0, 0, 0, 80)
 MARKER_BOX_COLOR = QColor(255, 255, 255, 225)
 MARKER_TEXT_COLOR = QColor("#a35f00")
 
+# Width of the signal traces, in pixels.
+TRACE_WIDTH = 2.0
+
 # ---------------------------------------------------------------- ring buffer
 
 
@@ -203,6 +206,9 @@ class Buffers:
     bench: bool = False
     saturated: bool = False
     eda_absent: bool = False
+    # Set while an imported file is playing: the BLE decoder then drops any
+    # late notification instead of mixing live data into the offline rings.
+    offline: bool = False
 
     def clear(self) -> None:
         with self.lock:
@@ -250,6 +256,11 @@ class Decoder:
             eda = float(rest[11])
 
             with self.bufs.lock:
+                if self.bufs.offline:
+                    # Imported playback owns the rings; drop late BLE frames
+                    # that arrive while the link is still shutting down.
+                    del self.buf[: FRAME.size]
+                    continue
                 if self.bufs.last_seq is not None:
                     gap = (seq - self.bufs.last_seq) & 0xFFFF
                     # A huge gap means the device rebooted and seq restarted,
@@ -358,6 +369,14 @@ class BLERunner:
             self.log(f"Device found, connecting to {device.name or device.address} ...")
             client = BleakClient(device, disconnected_callback=self._on_disconnect)
             await client.connect()
+            if self._want_stop:
+                # Disconnect/import happened while the scan was finishing;
+                # do not let live data mix into an offline playback session.
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                return False
             self.client = client
             # New session: seq restarts at 0, do not count that as packet loss.
             self.decoder.reset_sequence()
@@ -756,7 +775,7 @@ class WavePane(QWidget):
         xs = plot.left() + (ts - self._t0) * scale_x
         ys = plot.bottom() - (self._values - lo) * scale_y
         points = [QPointF(x, y) for x, y in zip(xs.tolist(), ys.tolist())]
-        p.setPen(QPen(self._color, 1))
+        p.setPen(QPen(self._color, TRACE_WIDTH))
         p.drawPolyline(QPolygonF(points))
 
     def _draw_envelope(self, p: QPainter, plot: QRectF, lo: float) -> None:
@@ -804,7 +823,7 @@ class WavePane(QWidget):
             QLineF(left + cols[i] + 0.5, ymin[i], left + cols[i] + 0.5, ymax[i] + 1)
             for i in range(cols.size)
         ]
-        p.setPen(QPen(self._color, 1))
+        p.setPen(QPen(self._color, TRACE_WIDTH))
         p.drawLines(lines)
 
 # ---------------------------------------------------------------- main window
@@ -839,6 +858,10 @@ class MainWindow(QMainWindow):
         # Effective span per pane: the selected zoom is an upper bound, each
         # channel is clamped so its own waveform always fits.
         self._spans = {key: BASE_SPANS[key] for key in ("emg", "ppg", "eda")}
+        # 1x span for each pane. Live data uses the hardware full scale;
+        # importing a file replaces this with the file's own range.
+        self._pane_base_spans = {key: BASE_SPANS[key]
+                                 for key in ("emg", "ppg", "eda")}
         # 1x span hint for EDA; tightened to the observed conductance range on
         # the first fit (see _apply_levels/_autofit).
         self._eda_base_span = BASE_SPAN_US
@@ -859,6 +882,21 @@ class MainWindow(QMainWindow):
         self._rate_hist = collections.deque()
         self.PLAY_MARGIN_S = 0.15
 
+        # Offline CSV playback: the file is fed into the same ring buffers at
+        # real time, so plotting, pausing, scrubbing and export all keep
+        # working exactly as they do for a live BLE stream.
+        self._file_emg: np.ndarray | None = None
+        self._file_ppg: np.ndarray | None = None
+        self._file_eda: np.ndarray | None = None
+        self._file_times: np.ndarray | None = None
+        self._file_pos = 0
+        self._file_elapsed = 0.0
+        self._file_clock = 0.0
+        self._file_duration = 0.0
+        self._file_done = False
+        self._file_paused = False
+        self._file_name = ""
+
         central = QWidget()
         layout = QVBoxLayout(central)
 
@@ -869,11 +907,14 @@ class MainWindow(QMainWindow):
         self.btn_stop = QPushButton("Stop sampling")
         self.btn_stop.setCheckable(True)
         self.btn_clear = QPushButton("Clear")
+        self.btn_import = QPushButton("Import CSV")
+        self.btn_import.setToolTip(
+            "Play a recorded CSV (time_s, emg_mv, ppg_mv, eda_us) in real time")
         self.btn_export = QPushButton("Export CSV")
         self.btn_export.setToolTip(
             "Save the buffered history (up to 60 s) as a CSV table")
         for b in (self.btn_connect, self.btn_disconnect, self.btn_stop,
-                  self.btn_clear, self.btn_export):
+                  self.btn_clear, self.btn_import, self.btn_export):
             bar.addWidget(b)
         self.status = QLabel("Not connected")
         # A fixed width keeps the toolbar from re-laying out whenever the
@@ -915,6 +956,9 @@ class MainWindow(QMainWindow):
 
         controls.addStretch(1)
         self.delay_label = QLabel("Delay: 0.0 s")
+        # Playback progress changes every frame; a fixed width stops the whole
+        # control row from re-laying out on each update.
+        self.delay_label.setMinimumWidth(260)
         controls.addWidget(self.delay_label)
         layout.addLayout(controls)
 
@@ -946,9 +990,10 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         # ---- signals
-        self.btn_connect.clicked.connect(self.ble.connect)
+        self.btn_connect.clicked.connect(self._connect_live)
         self.btn_disconnect.clicked.connect(self.ble.disconnect)
         self.btn_clear.clicked.connect(self._clear)
+        self.btn_import.clicked.connect(self._import_csv)
         self.btn_export.clicked.connect(self._export_csv)
         self.btn_latest.clicked.connect(lambda: self.slider.setValue(1000))
         self.slider.valueChanged.connect(self._on_slider)
@@ -993,7 +1038,24 @@ class MainWindow(QMainWindow):
 
         The link, the window and the buffered history stay alive; only new
         samples stop arriving. Pressing the button again resumes the stream.
+        In CSV playback mode the same button pauses the file feed.
         """
+        if self._file_emg is not None:
+            if stopped:
+                self._file_elapsed = self._file_elapsed_now()
+                self._file_paused = True
+                # Hold the view exactly at the newest played sample.
+                self._play_pos = float(self.bufs.emg.total)
+                self._play_last_t = None
+                self._log("Playback paused, press Resume to continue")
+            else:
+                self._file_clock = time.monotonic()
+                self._file_paused = False
+                self._log("Playback resumed")
+            self.btn_stop.setText(
+                "Resume playback" if stopped else "Pause playback")
+            return
+
         self._device_stopped = stopped
         self.ble.send_command(CMD_STOP if stopped else CMD_START)
         self.btn_stop.setText("Resume sampling" if stopped else "Stop sampling")
@@ -1070,9 +1132,9 @@ class MainWindow(QMainWindow):
                 lo, hi = self._extent_phys(values, key)
                 self._centers[key] = (lo + hi) / 2
                 needed = max(hi - lo, 1.0) * 1.10
-                # 1x covers each channel's own full scale (mV for the ADC
-                # channels, the observed range for the EDA board).
-                base = self._eda_base_span if key == "eda" else BASE_SPANS[key]
+                # 1x covers each pane's base span: the hardware full scale for
+                # live data, or the imported file's own range.
+                base = self._eda_base_span if key == "eda" else self._pane_base_spans[key]
                 if key == "eda":
                     base = min(BASE_SPAN_US, max(EDA_MIN_SPAN_US, needed))
                     self._eda_base_span = base
@@ -1161,10 +1223,13 @@ class MainWindow(QMainWindow):
         self._play_pos = max(0.0, self._play_pos)
         return self._play_pos / EMG_FS
 
-    def _clear(self) -> None:
+    def _clear(self, offline: bool = False) -> None:
+        with self.bufs.lock:
+            self.bufs.offline = offline
         self.bufs.clear()
         self._centers = {"emg": None, "ppg": None, "eda": None}
-        self._spans = {key: BASE_SPAN_MV for key in self.panes}
+        self._spans = {key: BASE_SPANS[key] for key in self.panes}
+        self._pane_base_spans = {key: BASE_SPANS[key] for key in self.panes}
         self._applied = {key: (None, None) for key in self.panes}
         self._markers.clear()
         while not self._marker_q.empty():
@@ -1176,7 +1241,245 @@ class MainWindow(QMainWindow):
         self._play_last_t = None
         self._play_pos = 0.0
         self._rate_est = EMG_FS
+        self._rate_hist.clear()
+        self._last_latest_s = 0.0
         self.slider.setValue(1000)
+        self._reset_file_playback()
+
+    # ---- CSV import / playback
+
+    def _connect_live(self) -> None:
+        """Start the BLE stream, dropping any offline playback first."""
+        if self._file_emg is not None:
+            self._clear()
+        self.ble.connect()
+
+    def _reset_file_playback(self) -> None:
+        """Leave CSV playback mode and restore the live-sampling button text."""
+        had_file = self._file_emg is not None
+        self._file_emg = None
+        self._file_ppg = None
+        self._file_eda = None
+        self._file_times = None
+        self._file_pos = 0
+        self._file_elapsed = 0.0
+        self._file_clock = 0.0
+        self._file_duration = 0.0
+        self._file_done = False
+        self._file_paused = False
+        self._file_name = ""
+        if had_file:
+            self.btn_stop.blockSignals(True)
+            self.btn_stop.setChecked(False)
+            self.btn_stop.blockSignals(False)
+            self.btn_stop.setText("Stop sampling")
+
+    def _file_elapsed_now(self) -> float:
+        """Seconds of file content that should have been played by now."""
+        if self._file_paused:
+            return self._file_elapsed
+        return self._file_elapsed + (time.monotonic() - self._file_clock)
+
+    def _import_csv(self) -> None:
+        """Load a recorded CSV and play it back in real time."""
+        # Prefer the bundled sample folder, then Documents, so the simulation
+        # file is one click away in a normal checkout.
+        repo_signal = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))), "signal")
+        documents = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation)
+        start_dir = repo_signal if os.path.isdir(repo_signal) else (
+            documents or os.getcwd())
+        # Preselect the real sample when it is present; any other CSV is still
+        # one click away in the same dialog.
+        sample = os.path.join(start_dir, "real_bme_20s.csv")
+        start_path = sample if os.path.isfile(sample) else start_dir
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import signal CSV", start_path,
+            "CSV files (*.csv);;All files (*)")
+        if path:
+            self._load_playback(path)
+
+    def _load_playback(self, path: str) -> None:
+        """Parse `path` and start playing it; called by Import CSV."""
+        try:
+            times, emg, ppg, eda, markers = self._read_signal_csv(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self, "Import failed",
+                f"Could not read {os.path.basename(path)}:\n{exc}")
+            return
+
+        # A live BLE stream would mix into the same rings, so go offline first.
+        self.ble.disconnect()
+        self._clear(offline=True)
+        self._file_emg = emg
+        self._file_ppg = ppg
+        self._file_eda = eda
+        self._file_times = times
+        self._file_pos = 0
+        self._file_elapsed = 0.0
+        self._file_clock = time.monotonic()
+        self._file_duration = float(times[-1]) + 1.0 / EMG_FS
+        self._file_done = False
+        self._file_paused = False
+        self._file_name = os.path.basename(path)
+        self._markers = list(markers)
+        self._device_stopped = False
+        self.btn_stop.blockSignals(True)
+        self.btn_stop.setChecked(False)
+        self.btn_stop.blockSignals(False)
+        self.btn_stop.setText("Pause playback")
+        # The file is only millivolts/µS wide: fit the panes to it so 1x shows
+        # the whole recording instead of a flat line on the ADC full scale.
+        self.cmb_zoom.blockSignals(True)
+        self.cmb_zoom.setCurrentIndex(0)
+        self.cmb_zoom.blockSignals(False)
+        self.zoom = 1.0
+        self._fit_playback_levels(emg, ppg, eda)
+        self._log(f"Playing {self._file_name} "
+                  f"({self._file_duration:.1f} s, {emg.size} EMG samples)")
+
+    def _fit_playback_levels(self, emg: np.ndarray, ppg: np.ndarray,
+                             eda: np.ndarray) -> None:
+        """Fit every pane to the whole file before playback starts."""
+        for key, raw in (("emg", emg), ("ppg", ppg), ("eda", eda)):
+            phys = raw * CHANNEL_SCALE[key]
+            lo, hi = float(phys.min()), float(phys.max())
+            center = (lo + hi) / 2.0
+            span = max(hi - lo, 1.0) * 1.10
+            self._centers[key] = center
+            self._spans[key] = span
+            self._pane_base_spans[key] = span
+            self._applied[key] = (center, span)
+            self.panes[key].set_level(center, span)
+            if key == "eda":
+                self._eda_base_span = span
+
+    @staticmethod
+    def _read_signal_csv(
+            path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+                                list[tuple[float, str]]]:
+        """Parse the viewer CSV format: time_s, emg_mv, ppg_mv, eda_us[, marker].
+
+        Rows are 1 ms EMG samples and PPG/EDA are held for ten rows, matching
+        Export CSV. Raw-count files from the web viewer (emg, ppg, eda columns)
+        are accepted too. Returns counts (the unit the buffers store),
+        normalized so the first row starts at t = 0.
+        """
+        physical = ("emg_mv", "ppg_mv", "eda_us")
+        raw_counts = ("emg", "ppg", "eda")
+        times: list[float] = []
+        emg: list[float] = []
+        ppg: list[float] = []
+        eda: list[float] = []
+        markers: list[tuple[float, str]] = []
+
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            reader = csv.DictReader(fh)
+            if reader.fieldnames is None:
+                raise ValueError("empty file")
+            reader.fieldnames = [name.strip().lower() for name in reader.fieldnames]
+            fields = set(reader.fieldnames)
+            if "time_s" not in fields:
+                raise ValueError("missing column: time_s")
+            if set(physical) <= fields:
+                value_names = physical
+            elif set(raw_counts) <= fields:
+                value_names = raw_counts
+            else:
+                raise ValueError(
+                    "need emg_mv/ppg_mv/eda_us (physical units) "
+                    "or emg/ppg/eda (raw counts)")
+            columns = ("time_s", *value_names)
+            for line_no, row in enumerate(reader, start=2):
+                raw = [(row.get(name) or "").strip() for name in columns]
+                if not any(raw):
+                    continue
+                try:
+                    t, e, p, d = (float(v) for v in raw)
+                except ValueError:
+                    raise ValueError(f"non-numeric value on line {line_no}") from None
+                times.append(t)
+                emg.append(e)
+                ppg.append(p)
+                eda.append(d)
+                label = (row.get("marker") or "").strip()
+                if label:
+                    markers.append((t, label))
+
+        if len(times) < 20:
+            raise ValueError("need at least 20 rows (two 100 Hz frames)")
+
+        t = np.asarray(times, np.float64)
+        diff = np.diff(t)
+        if np.any(diff < 0.0):
+            raise ValueError("time_s must not go backwards")
+        step = float(np.median(diff)) if diff.size else 0.0
+        # The desktop export has exact 1 ms rows, so timestamps drive playback.
+        # The web viewer stamps each BLE notification instead: the ten EMG
+        # samples of a burst share one timestamp, so those files are paced on
+        # the 1 kHz row grid instead.
+        timestamped = bool(np.all(diff > 0.0) and 0.0005 <= step <= 0.0015)
+
+        frames = len(times) // 10
+        keep = frames * 10
+        t0 = float(t[0])
+        if timestamped:
+            rel_t = t[:keep] - t0
+        else:
+            rel_t = np.arange(keep, dtype=np.float64) / EMG_FS
+        if value_names == raw_counts:
+            emg_raw = np.asarray(emg[:keep], np.float32)
+            ppg_raw = np.asarray(ppg[:keep:10], np.float32)
+            eda_raw = np.asarray(eda[:keep:10], np.float32)
+        else:
+            emg_raw = (np.asarray(emg[:keep], np.float32)
+                       / np.float32(CHANNEL_SCALE["emg"]))
+            ppg_raw = (np.asarray(ppg[:keep:10], np.float32)
+                       / np.float32(CHANNEL_SCALE["ppg"]))
+            eda_raw = (np.asarray(eda[:keep:10], np.float32)
+                       / np.float32(CHANNEL_SCALE["eda"]))
+        last_t = float(rel_t[-1])
+        if timestamped:
+            markers = [(mt - t0, label) for mt, label in markers
+                       if 0.0 <= mt - t0 <= last_t + 1e-9]
+        else:
+            markers = [
+                (min(max(int(np.searchsorted(t, mt, side="left")), 0),
+                     keep - 1) / EMG_FS, label)
+                for mt, label in markers
+                if t0 <= mt <= t[keep - 1]
+            ]
+        return rel_t, emg_raw, ppg_raw, eda_raw, markers
+
+    def _pump_file_playback(self) -> None:
+        """Feed the imported file into the ring buffers at real time."""
+        if (self._file_emg is None or self._file_times is None
+                or self._file_done or self._file_paused):
+            return
+        elapsed = self._file_elapsed_now()
+        rows = int(np.searchsorted(self._file_times, elapsed, side="right"))
+        rows = min(rows, self._file_emg.size)
+        rows -= rows % 10
+        if rows > self._file_pos:
+            frame0 = self._file_pos // 10
+            frame1 = rows // 10
+            with self.bufs.lock:
+                self.bufs.emg.push_many(self._file_emg[self._file_pos:rows])
+                self.bufs.ppg.push_many(self._file_ppg[frame0:frame1])
+                self.bufs.eda.push_many(self._file_eda[frame0:frame1])
+                self.bufs.frames += frame1 - frame0
+                self.bufs.emg_rate = EMG_FS
+                self.bufs.bench = False
+                self.bufs.saturated = False
+                self.bufs.eda_absent = False
+            self._file_pos = rows
+        if self._file_pos >= self._file_emg.size:
+            self._file_done = True
+            self._file_elapsed = self._file_duration
+            self._log(f"Playback finished: {self._file_name}")
 
     # ---- CSV export
 
@@ -1407,6 +1710,9 @@ class MainWindow(QMainWindow):
             self.timer.start(int(max(5.0, self.FRAME_MS - elapsed_ms)))
 
     def _refresh_frame(self) -> None:
+        # Advance CSV playback before reading the head; it pushes into the same
+        # rings a live device would, so everything below is source-agnostic.
+        self._pump_file_playback()
         latest_s = self.bufs.emg.total / EMG_FS
 
         # If samples keep arriving while the button says "stopped", the device
@@ -1424,10 +1730,13 @@ class MainWindow(QMainWindow):
         # the view at that moment while acquisition keeps running.
         if self._paused:
             end_s = min(self._paused_end_s, latest_s)
-        elif self._device_stopped:
+        elif self._device_stopped or self._file_paused:
             # No new samples: hold the frozen position exactly, without letting
             # the playhead advance to the end of the buffered data.
             end_s = self._play_pos / EMG_FS
+        elif self._file_done:
+            # The file has no newest-sample margin to hide, so show its end.
+            end_s = latest_s
         else:
             end_s = self._playhead_s(latest_s)
         # Never ask for a window that reaches further back than the buffer.
@@ -1446,7 +1755,13 @@ class MainWindow(QMainWindow):
             self.slider.setEnabled(want_enabled)
 
         delay = max(0.0, latest_s - end_s)
-        if self._paused:
+        if self._file_emg is not None:
+            state = (" [DONE]" if self._file_done
+                     else " [PAUSED]" if self._file_paused else "")
+            review = " [REVIEW]" if self._paused else ""
+            text = (f"Playback {self._file_pos / EMG_FS:5.1f} / "
+                    f"{self._file_duration:5.1f} s{state}{review}")
+        elif self._paused:
             text = f"Delay: {delay:5.1f} s  [PAUSED]"
         elif self._device_stopped:
             text = "Sampling stopped"
@@ -1509,7 +1824,10 @@ class MainWindow(QMainWindow):
                 return
             self._status_t = now
             loss_pct = 100.0 * lost / max(1, frames + lost)
-            mode = "bench" if bench else "live"
+            if self._file_emg is not None:
+                mode = "file"
+            else:
+                mode = "bench" if bench else "live"
             sat_text = " | saturated" if saturated else ""
             eda_text = " | EDA: no board" if eda_absent else ""
             stop_text = " | stopped" if self._device_stopped else ""

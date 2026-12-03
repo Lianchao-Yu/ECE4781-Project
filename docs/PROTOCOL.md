@@ -106,3 +106,5 @@ frame and logs a warning instead of sending truncated data.
   PPG/EDA value for the whole frame. The web viewer writes raw counts; the
   desktop viewer's Export CSV writes the same layout in physical units:
   `time_s, emg_mv, ppg_mv, eda_us, marker`.
+- The desktop viewer's Import CSV reads that same layout and feeds it into the
+  ring buffers at real time, so a recording replays exactly like a live link.
